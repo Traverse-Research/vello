@@ -118,9 +118,24 @@ struct BufferProperties {
     name: &'static str,
 }
 
+// PATCH(breda): identity of a pooled transient texture (the per-frame image
+// atlas and gradient ramps).
+#[derive(Hash, PartialEq, Eq)]
+struct ImageProperties {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
 #[derive(Default)]
 struct ResourcePool {
     bufs: HashMap<BufferProperties, Vec<Buffer>>,
+    // PATCH(breda): implements the `free_images` TODO below. Every frame
+    // that draws an image allocates and frees a fresh multi-megabyte atlas
+    // texture; that allocation storm (a dedicated CreateHeap per frame on
+    // DX12) intermittently faulted the NVIDIA driver and took the device
+    // down. Freed textures park here and frames reuse them instead.
+    images: HashMap<ImageProperties, Vec<(Texture, TextureView)>>,
 }
 
 /// The transient bind map contains short-lifetime resources.
@@ -430,31 +445,13 @@ impl WgpuEngine {
                     let block_size = format
                         .block_copy_size(None)
                         .expect("ImageFormat must have a valid block size");
-                    let texture = device.create_texture(&wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width: image_proxy.width,
-                            height: image_proxy.height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    // PATCH(breda): pooled instead of created per frame.
+                    let (texture, texture_view) = self.pool.get_image(
+                        image_proxy.width,
+                        image_proxy.height,
                         format,
-                        view_formats: &[],
-                    });
-                    let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                        label: None,
-                        dimension: Some(TextureViewDimension::D2),
-                        usage: None,
-                        aspect: TextureAspect::All,
-                        mip_level_count: None,
-                        base_mip_level: 0,
-                        base_array_layer: 0,
-                        array_layer_count: None,
-                        format: Some(format),
-                    });
+                        device,
+                    );
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &texture,
@@ -478,12 +475,25 @@ impl WgpuEngine {
                         .insert_image(image_proxy.id, texture, texture_view);
                 }
                 Command::WriteImage(proxy, [x, y], image) => {
-                    let (texture, _) = self.bind_map.get_or_create_image(*proxy, device);
+                    let (texture, _) =
+                        self.bind_map
+                            .get_or_create_image(*proxy, &mut self.pool, device);
                     let format = proxy.format.to_wgpu();
                     let block_size = format
                         .block_copy_size(None)
                         .expect("ImageFormat must have a valid block size");
-                    if let Some(overrider) = self.image_overrides.get(&image.data.id()) {
+                    // PATCH(breda): GPU-fault bisection. Overridden images are
+                    // the engine's shared textures: this copy is the only
+                    // cross-device read on this device. `=1` skips it (images
+                    // render stale/black) to isolate the crash source.
+                    static SKIP_OVERRIDE_COPIES: std::sync::OnceLock<bool> =
+                        std::sync::OnceLock::new();
+                    let skip = *SKIP_OVERRIDE_COPIES.get_or_init(|| {
+                        std::env::var("BREDA_VELLO_SKIP_OVERRIDE_COPIES").as_deref() == Ok("1")
+                    });
+                    if skip && self.image_overrides.contains_key(&image.data.id()) {
+                        // Intentionally left unwritten.
+                    } else if let Some(overrider) = self.image_overrides.get(&image.data.id()) {
                         encoder.copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &overrider.texture,
@@ -767,8 +777,10 @@ impl WgpuEngine {
             }
         }
         for id in free_images {
-            if let Some((_texture, _view)) = self.bind_map.image_map.remove(&id) {
-                // TODO: have a pool to avoid needless re-allocation
+            if let Some((texture, view)) = self.bind_map.image_map.remove(&id) {
+                // PATCH(breda): the upstream TODO — park freed transient
+                // textures for reuse instead of a free+CreateHeap per frame.
+                self.pool.recycle_image(texture, view);
             }
         }
         Ok(())
@@ -927,41 +939,20 @@ impl BindMap {
         self.buf_map.get(&proxy.id)
     }
 
+    // PATCH(breda): materialization goes through the pool instead of
+    // creating a fresh texture (the per-frame atlas allocation storm).
     fn get_or_create_image(
         &mut self,
         proxy: ImageProxy,
+        pool: &mut ResourcePool,
         device: &Device,
     ) -> &(Texture, TextureView) {
         match self.image_map.entry(proxy.id) {
             Entry::Occupied(occupied) => occupied.into_mut(),
             Entry::Vacant(vacant) => {
-                let format = proxy.format.to_wgpu();
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: proxy.width,
-                        height: proxy.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                    format,
-                    view_formats: &[],
-                });
-                let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: None,
-                    usage: None,
-                    dimension: Some(TextureViewDimension::D2),
-                    aspect: TextureAspect::All,
-                    mip_level_count: None,
-                    base_mip_level: 0,
-                    base_array_layer: 0,
-                    array_layer_count: None,
-                    format: Some(proxy.format.to_wgpu()),
-                });
-                vacant.insert((texture, texture_view))
+                let image =
+                    pool.get_image(proxy.width, proxy.height, proxy.format.to_wgpu(), device);
+                vacant.insert(image)
             }
         }
     }
@@ -995,6 +986,73 @@ impl ResourcePool {
             usage,
             mapped_at_creation: false,
         })
+    }
+
+    // PATCH(breda): pooled counterpart of `get_buf` for the transient
+    // textures (image atlas, gradient ramps). Usage is the fixed
+    // TEXTURE_BINDING | COPY_DST both creation sites want.
+    fn get_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        device: &Device,
+    ) -> (Texture, TextureView) {
+        let props = ImageProperties {
+            width,
+            height,
+            format,
+        };
+        if let Some(images) = self.images.get_mut(&props) {
+            if let Some(image) = images.pop() {
+                return image;
+            }
+        }
+        // Creations should dry up after the first frames; steady-state
+        // spam here means the pool is not taking effect.
+        eprintln!("vello pool: creating {width}x{height} {format:?}");
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vello transient (pooled)"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            format,
+            view_formats: &[],
+        });
+        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            dimension: Some(TextureViewDimension::D2),
+            usage: None,
+            aspect: TextureAspect::All,
+            mip_level_count: None,
+            base_mip_level: 0,
+            base_array_layer: 0,
+            array_layer_count: None,
+            format: Some(format),
+        });
+        (texture, texture_view)
+    }
+
+    // PATCH(breda): recycle a freed texture. Buckets stay tiny (double
+    // buffering at most); sizes only change when the atlas grows, so stale
+    // buckets are bounded and dropped once over the cap.
+    fn recycle_image(&mut self, texture: Texture, view: TextureView) {
+        const KEPT_PER_BUCKET: usize = 4;
+        let props = ImageProperties {
+            width: texture.width(),
+            height: texture.height(),
+            format: texture.format(),
+        };
+        let bucket = self.images.entry(props).or_default();
+        if bucket.len() < KEPT_PER_BUCKET {
+            bucket.push((texture, view));
+        }
     }
 
     /// Quantize a size up to the nearest size class.

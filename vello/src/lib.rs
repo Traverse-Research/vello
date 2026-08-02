@@ -80,6 +80,13 @@
 
 // LINEBENDER LINT SET - lib.rs - v2
 // See https://linebender.org/wiki/canonical-lints/
+// PATCH(breda): vendored from crates.io 0.6.0 with one patch (see
+// `wgpu_engine.rs`): transient textures pool instead of alloc/free per frame.
+#![allow(
+    warnings,
+    clippy::all,
+    reason = "vendored third-party code; keep the diff against upstream minimal"
+)]
 // These lints aren't included in Cargo.toml because they
 // shouldn't apply to examples and tests
 #![warn(unused_crate_dependencies)]
